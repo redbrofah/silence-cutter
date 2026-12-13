@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Silence Cutter</title>
+<meta name="description" content="Remove silent parts from audio in your browser and download a WAV. Files never leave your device.">
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--fg:#17202b;--mute:#5d6b7c;--line:#dbe0e7;--acc:#1266d6;--cut:rgba(226,72,61,.22)}
+@media(prefers-color-scheme:dark){:root{--bg:#10151c;--card:#18202a;--fg:#e8edf3;--mute:#93a1b2;--line:#2b3542;--acc:#4c9bff;--cut:rgba(255,100,90,.25)}}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 system-ui,sans-serif}
+main{max-width:860px;margin:0 auto;padding:24px 16px}
+h1{margin:0;font-size:28px}p{margin:4px 0 16px;color:var(--mute)}
+#drop{display:block;border:2px dashed var(--line);background:var(--card);border-radius:12px;padding:36px 16px;text-align:center;cursor:pointer}
+#drop.over,#drop:focus-within{border-color:var(--acc)}
+#file{position:absolute;opacity:0;width:1px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-top:16px}
+canvas{width:100%;height:140px;display:block}
+label.s{display:grid;grid-template-columns:170px 1fr 80px;gap:10px;align-items:center}
+input[type=range]{width:100%;accent-color:var(--acc)}
+button{font:600 16px system-ui,sans-serif;border:1px solid var(--acc);border-radius:8px;padding:10px 18px;cursor:pointer;background:none;color:var(--acc)}
+button.main{background:var(--acc);color:#fff}button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+@media(max-width:520px){label.s{grid-template-columns:1fr 70px}label.s span{grid-column:1/-1}}
+</style>
+</head>
+<body>
+<main>
+<h1>Silence Cutter</h1>
+<p>Add an audio file and the silent parts are removed automatically. Your file stays on your device and is never uploaded.</p>
+<label id="drop"><input type="file" id="file" accept="audio/*,video/mp4,.m4a,.mp3,.wav"><b>Drop a file here, or click to choose</b><br>MP3, WAV, M4A. For a video, only the audio is exported.</label>
+<p id="status" role="status"></p>
+<div id="panel" hidden>
+  <div class="card"><canvas id="wave"></canvas><div>Red areas will be cut.</div><b id="stats"></b></div>
+  <div class="card">
+    <label class="s"><span>Silence threshold</span><input type="range" id="th" min="-70" max="-15" step="1"><output id="thv"></output></label>
+    <label class="s"><span>Minimum silence length</span><input type="range" id="min" min="0.1" max="2" step="0.05" value="0.35"><output id="minv"></output></label>
+    <label class="s"><span>Padding around speech</span><input type="range" id="pad" min="0" max="0.4" step="0.01" value="0.1"><output id="padv"></output></label>
+  </div>
+  <div class="row">
+    <button class="main" id="save">Download trimmed audio (WAV)</button>
+    <button id="play">Play result</button>
+  </div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id), HOP=0.01;
+let buf=null,db=[],keep=[],name='audio',ctx=null,src=null,job=0;
+
+async function load(f){
+  if(!f)return;
+  const my=++job; stop(); $('panel').hidden=true; buf=null;
+  $('status').textContent='Reading file…';
+  try{
+    const data=await f.arrayBuffer();
+    const b=await new OfflineAudioContext(1,1,48000).decodeAudioData(data);
+    if(my!==job)return;
+    buf=b; name=f.name.replace(/\.[^.]+$/,'').replace(/[^\p{L}\p{M}\p{N} ._-]/gu,'')||'audio';
+  }catch(e){ if(my===job)$('status').textContent='Could not read this file. Convert it to MP3 or WAV and try again.'; return; }
+  analyse(); $('panel').hidden=false; $('status').textContent=f.name; update();
+}
+function analyse(){
+  const n=Math.round(buf.sampleRate*HOP), ch=[...Array(buf.numberOfChannels)].map((_,i)=>buf.getChannelData(i));
+  db=[];
+  for(let s=0;s<buf.length;s+=n){
+    let best=0,e=Math.min(s+n,buf.length);
+    for(const c of ch){let sum=0;for(let i=s;i<e;i++)sum+=c[i]*c[i];best=Math.max(best,sum/(e-s));}
+    db.push(10*Math.log10(best+1e-12));
+  }
+  const q=[...db].sort((a,b)=>a-b), at=p=>q[Math.floor(p*(q.length-1))];
+  const floor=Math.max(at(.05),-75), loud=at(.9);
+  $('th').value=Math.round(Math.min(-20,Math.max(-55,floor+(loud-floor)*.3)));
+}
+function segments(){
+  const th=+$('th').value, min=+$('min').value, pad=+$('pad').value, dur=buf.duration, cuts=[];
+  let start=null;
+  for(let i=0;i<=db.length;i++){
+    const quiet=i<db.length&&db[i]<th;
+    if(quiet&&start===null)start=i;
+    if(!quiet&&start!==null){
+      const a=start*HOP,b=Math.min(i*HOP,dur); start=null;
+      if(b-a<min)continue;
+      const x=a<=0?0:a+pad, y=b>=dur-HOP?dur:b-pad;
+      if(y-x>0.02)cuts.push([x,y]);
+    }
+  }
+  const out=[];let t=0;
+  for(const [a,b] of cuts){if(a>t)out.push([t,a]);t=b;}
+  if(t<dur)out.push([t,dur]);
+  return out;
+}
+const fmt=s=>{const t=Math.round(s);return Math.floor(t/60)+':'+String(t%60).padStart(2,'0')};
+function update(){
+  if(!buf)return; stop(); keep=segments();
+  $('thv').textContent=$('th').value+' dB';
+  $('minv').textContent=(+$('min').value).toFixed(2)+' s';
+  $('padv').textContent=(+$('pad').value).toFixed(2)+' s';
+  const left=keep.reduce((s,[a,b])=>s+b-a,0);
+  $('stats').textContent=`Before ${fmt(buf.duration)} → after ${fmt(left)} (removing ${fmt(buf.duration-left)})`;
+  $('save').disabled=$('play').disabled=!keep.length;
+  draw();
+}
+function draw(){
+  const c=$('wave'),w=c.width=c.clientWidth*devicePixelRatio,h=c.height=140*devicePixelRatio,g=c.getContext('2d');
+  const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v);
+  g.fillStyle=css('--acc');
+  for(let x=0;x<w;x++){
+    let m=-99;for(let i=Math.floor(x/w*db.length),e=Math.max(i+1,Math.floor((x+1)/w*db.length));i<e&&i<db.length;i++)m=Math.max(m,db[i]);
+    const v=Math.max(1,Math.min(1,(m+60)/60)*h);g.fillRect(x,(h-v)/2,1,v);
+  }
+  g.fillStyle=css('--cut');let t=0;
+  for(const [a,b] of [...keep,[buf.duration,buf.duration]]){if(a>t)g.fillRect(t/buf.duration*w,0,(a-t)/buf.duration*w,h);t=b;}
+}
+function render(){
+  const sr=buf.sampleRate, parts=keep.map(([a,b])=>[Math.round(a*sr),Math.min(buf.length,Math.round(b*sr))]);
+  const len=parts.reduce((s,[a,b])=>s+b-a,0), fade=Math.round(sr*.008);
+  return [...Array(buf.numberOfChannels)].map((_,c)=>{
+    const d=buf.getChannelData(c),o=new Float32Array(len);let p=0;
+    for(const [a,b] of parts){
+      o.set(d.subarray(a,b),p);
+      const n=b-a,f=Math.min(fade,n>>1);
+      for(let i=0;i<f;i++){if(a>0)o[p+i]*=i/f;if(b<buf.length)o[p+n-1-i]*=i/f;}
+      p+=n;
+    }
+    return o;
+  });
+}
+function wav(ch,sr){
+  const n=ch[0].length,k=ch.length,v=new DataView(new ArrayBuffer(44+n*k*2));
+  const s=(o,t)=>[...t].forEach((x,i)=>v.setUint8(o+i,x.charCodeAt(0)));
+  s(0,'RIFF');v.setUint32(4,36+n*k*2,true);s(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);
+  v.setUint16(22,k,true);v.setUint32(24,sr,true);v.setUint32(28,sr*k*2,true);v.setUint16(32,k*2,true);v.setUint16(34,16,true);
+  s(36,'data');v.setUint32(40,n*k*2,true);
+  let o=44;for(let i=0;i<n;i++)for(let c=0;c<k;c++){v.setInt16(o,Math.max(-1,Math.min(1,ch[c][i]))*32767,true);o+=2;}
+  return new Blob([v],{type:'audio/wav'});
+}
+function stop(){if(src){src.onended=null;src.stop();src=null;}$('play').textContent='Play result';}
+$('play').onclick=()=>{
+  if(src)return stop();
+  ctx=ctx||new AudioContext();ctx.resume();
+  const ch=render(),b=ctx.createBuffer(ch.length,ch[0].length,buf.sampleRate);
+  ch.forEach((d,i)=>b.copyToChannel(d,i));
+  src=ctx.createBufferSource();src.buffer=b;src.connect(ctx.destination);src.onended=stop;src.start();
+  $('play').textContent='Stop';
+};
+$('save').onclick=()=>{
+  const data=wav(render(),buf.sampleRate), filename=name+' no silence.wav';
+  const a=document.createElement('a');a.href=URL.createObjectURL(data);a.download=filename;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+  $('status').textContent=filename;
+};
+$('file').onchange=e=>load(e.target.files[0]);
+for(const id of ['th','min','pad'])$(id).oninput=update;
+addEventListener('dragover',e=>{e.preventDefault();$('drop').classList.add('over')});
+addEventListener('dragleave',()=>$('drop').classList.remove('over'));
+addEventListener('drop',e=>{e.preventDefault();$('drop').classList.remove('over');load(e.dataTransfer.files[0])});
+addEventListener('resize',()=>buf&&draw());
+</script>
+</body>
+</html>
